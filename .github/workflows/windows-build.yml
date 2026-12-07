@@ -42,6 +42,7 @@ jobs:
     env:
       CLEAR_QT_BUILD_TREE: '1'
       CARGO_INCREMENTAL: '0'
+      SKIP_DUMPSYMS: '1'
 
     steps:
       - name: Clean up preinstalled software
