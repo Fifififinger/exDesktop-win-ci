@@ -91,6 +91,7 @@ jobs:
           $text = $text.Replace('SET CONFIGURATIONS=-debug-and-release', 'SET CONFIGURATIONS=-release')
           $text = [regex]::Replace($text, '(?m)^\s*-force-debug-info \^\r?\n', '')
           $text = [regex]::Replace($text, '(?m)^\s*cmake --build \. --config Debug\r?\n\s*cmake --install \. --config Debug\r?\n(\s*cmake --build \.\r?\n\s*cmake --install \.)', '$1')
+          $text = $text.Replace('shutil.rmtree(entry.path)', 'shutil.rmtree(entry.path, onerror=lambda f, p, e: (os.chmod(p, 0o777), f(p)))')
           [System.IO.File]::WriteAllText($prep, $text)
 
           $sdk = '10.0.26100.0'
@@ -248,6 +249,7 @@ jobs:
           $text = $text.Replace('SET CONFIGURATIONS=-debug-and-release', 'SET CONFIGURATIONS=-release')
           $text = [regex]::Replace($text, '(?m)^\s*-force-debug-info \^\r?\n', '')
           $text = [regex]::Replace($text, '(?m)^\s*cmake --build \. --config Debug\r?\n\s*cmake --install \. --config Debug\r?\n(\s*cmake --build \.\r?\n\s*cmake --install \.)', '$1')
+          $text = $text.Replace('shutil.rmtree(entry.path)', 'shutil.rmtree(entry.path, onerror=lambda f, p, e: (os.chmod(p, 0o777), f(p)))')
           [System.IO.File]::WriteAllText($prep, $text)
 
           $sdk = '10.0.26100.0'
