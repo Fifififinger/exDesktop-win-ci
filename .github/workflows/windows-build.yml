@@ -1,0 +1,421 @@
+name: Windows Release Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Audited metawka/exDesktop tag or commit SHA'
+        required: true
+        default: 'v7.4.7.1'
+        type: string
+      version_label:
+        description: 'Optional release version override (e.g. v7.4.7.1)'
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: 'Publish GitHub Release with Portable ZIP'
+        required: false
+        default: true
+        type: boolean
+      only_cache:
+        description: 'Only build and save ThirdParty/Libraries cache'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: metawka/exDesktop
+  PYTHON_EMBED_VERSION: '3.11.9'
+
+jobs:
+  libs:
+    name: Prepare Libraries (win64)
+    runs-on: windows-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: cmd
+    env:
+      CLEAR_QT_BUILD_TREE: '1'
+      CARGO_INCREMENTAL: '0'
+
+    steps:
+      - name: Clean up preinstalled software
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: 'x64'
+
+      - name: Prepare directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%userprofile%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%userprofile%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Checkout upstream exDesktop
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          path: TBuild/tdesktop
+
+      - name: Patch prepare.py for Release-only Qt and compute cache key
+        shell: pwsh
+        run: |
+          $repo = Join-Path $env:TBUILD 'tdesktop'
+          $prep = Join-Path $repo 'Telegram\build\prepare\prepare.py'
+          $qtVer = Join-Path $repo 'Telegram\build\qt_version.py'
+          $docPath = Join-Path $repo 'docs\building-win.md'
+
+          $text = [System.IO.File]::ReadAllText($prep)
+          $text = $text.Replace('SET CONFIGURATIONS=-debug-and-release', 'SET CONFIGURATIONS=-release')
+          $text = [regex]::Replace($text, '(?m)^\s*-force-debug-info \^\r?\n', '')
+          [System.IO.File]::WriteAllText($prep, $text)
+
+          $sdk = '10.0.26100.0'
+          if (Test-Path $docPath) {
+            $doc = [System.IO.File]::ReadAllText($docPath)
+            if ($doc -match '\*\*([0-9.]+)\*\* SDK version') {
+              $sdk = $Matches[1]
+            }
+          }
+          "SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $prepHash = (Get-FileHash $prep -Algorithm SHA256).Hash.ToLowerInvariant()
+          $qtHash = (Get-FileHash $qtVer -Algorithm SHA256).Hash.ToLowerInvariant()
+          $raw = "win64-release-v1|$sdk|$prepHash|$qtHash"
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $cacheKey = ([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($raw))) -replace '-', '').ToLowerInvariant()
+          "CACHE_KEY=$cacheKey" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "SDK=$sdk CACHE_KEY=$cacheKey"
+
+          git config --global user.email "ci@example.com"
+          git config --global user.name "CI"
+
+      - name: Check deps cache
+        id: cache-lookup
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.TBUILD }}\ThirdParty
+            ${{ env.LibrariesPath }}
+          key: win64-deps-${{ env.CACHE_KEY }}
+          lookup-only: true
+
+      - name: Restore previous cache
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.TBUILD }}\ThirdParty
+            ${{ env.LibrariesPath }}
+          key: win64-deps-${{ env.CACHE_KEY }}
+          restore-keys: win64-deps-
+
+      - name: Native Tools Command Prompt
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: Eden-CI/msvc-dev-cmd@master
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: '14.44'
+
+      - name: NuGet sources
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Build ThirdParty and Libraries
+        if: steps.cache-lookup.outputs.cache-hit != 'true'
+        run: |
+          %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
+
+      - name: Prune intermediate files before caching
+        if: always() && steps.cache-lookup.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TP=$(cygpath -u "$TBUILD/ThirdParty")
+          LP=$(cygpath -u "$LibrariesPath")
+          rm -rf "$TP/msys64/var/cache/pacman/pkg/"* "$TP/rust/cargo/registry/cache/"* 2>/dev/null || true
+          if [ -d "$LP" ]; then
+            cd "$LP"
+            rm -rf qt_* 2>/dev/null || true
+            sources=( '(' -path './tlottie/*' -o -path './wallet-engine/*' -o -path './tmath/*' -o -path './tmarkdown/*' ')' ! -path '*/target/*' ! -path '*/.git/*' )
+            keep=( -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.dll' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -name '*.prl' -o -name '*.json' -o '(' -path './Qt-*/*' ! -name '*.pdb' ')' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path './tdesktop_rust/out/src/wallet_engine/wallet_engine.cpp' )
+            find . '(' -type f -a '(' ! '(' "${keep[@]}" -o "${sources[@]}" ')' -o -name '*.pdb' ')' ')' -delete
+            find . -type d -empty -delete
+            du -sh "$TP" "$LP" || true
+          fi
+
+      - name: Save complete deps cache
+        if: success() && steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.TBUILD }}\ThirdParty
+            ${{ env.LibrariesPath }}
+          key: win64-deps-${{ env.CACHE_KEY }}
+
+      - name: Save partial deps cache on failure
+        if: failure() && steps.cache-lookup.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.TBUILD }}\ThirdParty
+            ${{ env.LibrariesPath }}
+          key: win64-deps-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+  build:
+    name: Build & Package Release (win64)
+    needs: libs
+    if: ${{ !inputs.only_cache }}
+    runs-on: windows-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: cmd
+    env:
+      CARGO_INCREMENTAL: '0'
+
+    steps:
+      - name: Clean up preinstalled software
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: 'x64'
+
+      - name: Prepare directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%userprofile%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%userprofile%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Checkout upstream exDesktop
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          path: TBuild/tdesktop
+
+      - name: Patch prepare.py for Release-only Qt and compute cache key
+        shell: pwsh
+        run: |
+          $repo = Join-Path $env:TBUILD 'tdesktop'
+          $prep = Join-Path $repo 'Telegram\build\prepare\prepare.py'
+          $qtVer = Join-Path $repo 'Telegram\build\qt_version.py'
+          $docPath = Join-Path $repo 'docs\building-win.md'
+
+          $text = [System.IO.File]::ReadAllText($prep)
+          $text = $text.Replace('SET CONFIGURATIONS=-debug-and-release', 'SET CONFIGURATIONS=-release')
+          $text = [regex]::Replace($text, '(?m)^\s*-force-debug-info \^\r?\n', '')
+          [System.IO.File]::WriteAllText($prep, $text)
+
+          $sdk = '10.0.26100.0'
+          if (Test-Path $docPath) {
+            $doc = [System.IO.File]::ReadAllText($docPath)
+            if ($doc -match '\*\*([0-9.]+)\*\* SDK version') {
+              $sdk = $Matches[1]
+            }
+          }
+          "SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $prepHash = (Get-FileHash $prep -Algorithm SHA256).Hash.ToLowerInvariant()
+          $qtHash = (Get-FileHash $qtVer -Algorithm SHA256).Hash.ToLowerInvariant()
+          $raw = "win64-release-v1|$sdk|$prepHash|$qtHash"
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $cacheKey = ([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($raw))) -replace '-', '').ToLowerInvariant()
+          "CACHE_KEY=$cacheKey" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "SDK=$sdk CACHE_KEY=$cacheKey"
+
+      - name: Restore ThirdParty & Libraries cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ env.TBUILD }}\ThirdParty
+            ${{ env.LibrariesPath }}
+          key: win64-deps-${{ env.CACHE_KEY }}
+          fail-on-cache-miss: true
+
+      - name: Prepare python311 headers, libs, and embed package
+        shell: pwsh
+        run: |
+          $pyBase = Join-Path $env:LibrariesPath 'python311'
+          $incDir = Join-Path $pyBase 'include'
+          $libDir = Join-Path $pyBase 'libs'
+          $embDir = Join-Path $pyBase 'embed'
+          New-Item -ItemType Directory -Force -Path $incDir, $libDir, $embDir | Out-Null
+
+          Copy-Item -Path (Join-Path $env:pythonLocation 'include\*') -Destination $incDir -Recurse -Force
+          Copy-Item -Path (Join-Path $env:pythonLocation 'libs\*') -Destination $libDir -Recurse -Force
+
+          $zipPath = Join-Path $env:RUNNER_TEMP 'python-embed.zip'
+          $url = "https://www.python.org/ftp/python/$($env:PYTHON_EMBED_VERSION)/python-$($env:PYTHON_EMBED_VERSION)-embed-amd64.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $embDir -Force
+          Remove-Item $zipPath -Force
+
+      - name: Native Tools Command Prompt
+        uses: Eden-CI/msvc-dev-cmd@master
+        with:
+          arch: x64
+          sdk: ${{ env.SDK }}
+          toolset: '14.44'
+
+      - name: Configure and Build Telegram.exe (Release)
+        env:
+          API_ID: ${{ secrets.TDESKTOP_API_ID }}
+          API_HASH: ${{ secrets.TDESKTOP_API_HASH }}
+        run: |
+          set "PATH=%TBUILD%\ThirdParty\msys64\ucrt64\bin;%TBUILD%\ThirdParty\jom;%TBUILD%\ThirdParty\gyp;%PATH%"
+          if not "%API_ID%"=="" if not "%API_HASH%"=="" (
+            set "API_ARGS=-D TDESKTOP_API_ID=%API_ID% -D TDESKTOP_API_HASH=%API_HASH%"
+          ) else (
+            set "API_ARGS=-D TDESKTOP_API_TEST=ON"
+          )
+
+          cd /d %TBUILD%\tdesktop\Telegram
+          call configure.bat ^
+            -G "Ninja Multi-Config" ^
+            %API_ARGS% ^
+            -D CMAKE_CONFIGURATION_TYPES=Release ^
+            -D DESKTOP_APP_ENABLE_LTO=OFF ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON ^
+            -D CMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+            -D CMAKE_POLICY_CMP0141=NEW
+          if errorlevel 1 exit /b 1
+
+          cmake --build %TBUILD%\tdesktop\out --config Release --target Telegram --parallel
+          if errorlevel 1 exit /b 1
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          $repo = Join-Path $env:TBUILD 'tdesktop'
+          $outRel = Join-Path $repo 'out\Release'
+          $exePath = Join-Path $outRel 'Telegram.exe'
+          if (-not (Test-Path $exePath)) {
+            throw "Telegram.exe not found at $exePath"
+          }
+
+          $ver = '${{ inputs.version_label }}'.Trim()
+          if (-not $ver) {
+            $refInput = '${{ inputs.ref }}'.Trim()
+            if ($refInput -match '^v?\d+\.\d+') {
+              $ver = $refInput
+            } else {
+              $verHeader = [System.IO.File]::ReadAllText((Join-Path $repo 'Telegram\SourceFiles\core\version.h'))
+              if ($verHeader -match 'AppVersionStr\s*=\s*"([^"]+)"') {
+                $ver = $Matches[1]
+              } else {
+                $ver = $refInput
+              }
+            }
+          }
+          if (-not $ver.StartsWith('v')) { $ver = "v$ver" }
+          "RELEASE_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $pkg = Join-Path $env:RUNNER_TEMP 'pkg\exDesktop'
+          if (Test-Path $pkg) { Remove-Item $pkg -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+
+          Copy-Item $exePath -Destination (Join-Path $pkg 'Telegram.exe') -Force
+          $relPython = Join-Path $outRel 'python'
+          if (Test-Path $relPython) {
+            Copy-Item $relPython -Destination (Join-Path $pkg 'python') -Recurse -Force
+          } else {
+            New-Item -ItemType Directory -Force -Path (Join-Path $pkg 'python') | Out-Null
+            Copy-Item (Join-Path $env:LibrariesPath 'python311\embed\*') -Destination (Join-Path $pkg 'python') -Recurse -Force
+            $exteraSrc = Join-Path $repo 'Telegram\SourceFiles\extera\python'
+            if (Test-Path $exteraSrc) {
+              Copy-Item $exteraSrc -Destination (Join-Path $pkg 'python\extera') -Recurse -Force
+            }
+          }
+
+          $tgwsSrc = Join-Path $repo 'Telegram\SourceFiles\extera\tgws'
+          if (Test-Path $tgwsSrc) {
+            Copy-Item $tgwsSrc -Destination (Join-Path $pkg 'python\tgws') -Recurse -Force
+          }
+
+          $sitePkg = Join-Path $pkg 'python\Lib\site-packages'
+          New-Item -ItemType Directory -Force -Path $sitePkg | Out-Null
+          python -m pip install --disable-pip-version-check --target $sitePkg `
+            requests beautifulsoup4 lxml pillow PyYAML packaging
+
+          Get-ChildItem -Path (Join-Path $pkg 'python') -Directory -Recurse -Filter '__pycache__' -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+
+          $zipName = "exDesktop-$ver-Update-Portable.zip"
+          $zipPath = Join-Path $env:GITHUB_WORKSPACE $zipName
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+
+          if (Get-Command 7z -ErrorAction SilentlyContinue) {
+            & 7z a -tzip -mx=5 $zipPath "$pkg\*"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Compress-Archive -Path "$pkg\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          }
+
+          "ZIP_PATH=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-Item $zipPath | Select-Object Name, Length
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_PATH }}
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ inputs.publish_release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_VERSION
+          $zip = $env:ZIP_PATH
+          $notes = "Portable Release build of $env:UPSTREAM_REPO @ ${{ inputs.ref }} (no LTCG, tdata excluded)."
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip --repo $env:GITHUB_REPOSITORY --clobber
+          } else {
+            gh release create $tag $zip --repo $env:GITHUB_REPOSITORY --title "exDesktop $tag" --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
