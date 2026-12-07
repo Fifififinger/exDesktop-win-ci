@@ -90,6 +90,7 @@ jobs:
           $text = [System.IO.File]::ReadAllText($prep)
           $text = $text.Replace('SET CONFIGURATIONS=-debug-and-release', 'SET CONFIGURATIONS=-release')
           $text = [regex]::Replace($text, '(?m)^\s*-force-debug-info \^\r?\n', '')
+          $text = [regex]::Replace($text, '(?m)^\s*cmake --build \. --config Debug\r?\n\s*cmake --install \. --config Debug\r?\n(\s*cmake --build \.\r?\n\s*cmake --install \.)', '$1')
           [System.IO.File]::WriteAllText($prep, $text)
 
           $sdk = '10.0.26100.0'
@@ -149,6 +150,7 @@ jobs:
       - name: Build ThirdParty and Libraries
         if: steps.cache-lookup.outputs.cache-hit != 'true'
         run: |
+          if not exist "%LibrariesPath%\cache_keys\qt_6.12.0" if exist "%LibrariesPath%\Qt-6.12.0" rmdir /Q /S "%LibrariesPath%\Qt-6.12.0"
           %TBUILD%\tdesktop\Telegram\build\prepare\win.bat silent
 
       - name: Prune intermediate files before caching
@@ -245,6 +247,7 @@ jobs:
           $text = [System.IO.File]::ReadAllText($prep)
           $text = $text.Replace('SET CONFIGURATIONS=-debug-and-release', 'SET CONFIGURATIONS=-release')
           $text = [regex]::Replace($text, '(?m)^\s*-force-debug-info \^\r?\n', '')
+          $text = [regex]::Replace($text, '(?m)^\s*cmake --build \. --config Debug\r?\n\s*cmake --install \. --config Debug\r?\n(\s*cmake --build \.\r?\n\s*cmake --install \.)', '$1')
           [System.IO.File]::WriteAllText($prep, $text)
 
           $sdk = '10.0.26100.0'
