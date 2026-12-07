@@ -6,7 +6,7 @@ on:
       ref:
         description: 'Audited metawka/exDesktop tag or commit SHA'
         required: true
-        default: 'v7.4.7.1'
+        default: 'v7.5.1.1'
         type: string
       version_label:
         description: 'Optional release version override (e.g. v7.4.7.1)'
@@ -161,7 +161,7 @@ jobs:
           if [ -d "$LP" ]; then
             cd "$LP"
             rm -rf qt_* 2>/dev/null || true
-            sources=( '(' -path './tlottie/*' -o -path './wallet-engine/*' -o -path './tmath/*' -o -path './tmarkdown/*' ')' ! -path '*/target/*' ! -path '*/.git/*' )
+            sources=( '(' -path './tlottie/*' -o -path './wallet-engine/*' -o -path './tinyasr/*' -o -path './tinylid/*' -o -path './tmath/*' -o -path './tmarkdown/*' ')' ! -path '*/target/*' ! -path '*/.git/*' )
             keep=( -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.dll' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' -o -name '*.prl' -o -name '*.json' -o '(' -path './Qt-*/*' ! -name '*.pdb' ')' -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path './tdesktop_rust/out/src/wallet_engine/wallet_engine.cpp' )
             find . '(' -type f -a '(' ! '(' "${keep[@]}" -o "${sources[@]}" ')' -o -name '*.pdb' ')' ')' -delete
             find . -type d -empty -delete
@@ -372,6 +372,11 @@ jobs:
           if (Test-Path $tgwsSrc) {
             Copy-Item $tgwsSrc -Destination (Join-Path $pkg 'python\tgws') -Recurse -Force
           }
+
+          $tgwsLib = Join-Path $pkg 'python\tgws\lib'
+          New-Item -ItemType Directory -Force -Path $tgwsLib | Out-Null
+          python -m pip install --disable-pip-version-check --target $tgwsLib `
+            "httpx[http2]==0.28.1" certifi exceptiongroup typing_extensions
 
           $sitePkg = Join-Path $pkg 'python\Lib\site-packages'
           New-Item -ItemType Directory -Force -Path $sitePkg | Out-Null
